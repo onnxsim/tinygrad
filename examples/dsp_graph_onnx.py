@@ -266,6 +266,18 @@ def main() -> None:
   real_compile = ops_dsp.DSPCompiler.compile
   ops_dsp.DSPCompiler.compile = lambda self, src: b"NOCOMPILE" + hashlib.sha256(src.encode()).digest()
   holder: dict = {}
+  # STATE_INPLACE (default on): a state output next_X (float32, X's shape) is assigned into the input X itself, so the program
+  # needs no per-run loop-back copy of it; tinygrad orders that write after every read of X. Its slice of the output buffer is
+  # left unwritten (the skel returns X when the caller asks for it). On the Q8B (Qwen3 KV caches, 2 MB per layer) the saving
+  # was within run-to-run noise: the fixed per-run cost is the FastRPC call, the graph thread and the VTCM/HMX acquire
+  gin = {vi.name: vi for vi in graph_inputs}
+  def _inplace_of(vo):
+    x = vo.name[5:]
+    if os.environ.get("STATE_INPLACE", "1") == "0" or not vo.name.startswith("next_") or x not in feeds: return None
+    to, ti = vo.type.tensor_type, gin[x].type.tensor_type
+    same = [d.dim_value for d in to.shape.dim] == [d.dim_value for d in ti.shape.dim]
+    return x if same and to.elem_type == 1 and ti.elem_type == 1 else None
+  inplace_names = {vo.name for vo in model.graph.output if _inplace_of(vo)} if len(model.graph.output) > 1 else set()
   def fn():
     r = run(feeds)
     outs = [r[vo.name] for vo in model.graph.output] if isinstance(r, dict) else [r]
@@ -276,10 +288,13 @@ def main() -> None:
     # producer under MULTIOUT) -- a Tensor.cat selected per element among all of them: BEVFormer's encoder + decoder in one
     # program (bev_embed 2500 x 256 + cls / bbox 900 x 10) spent 16.4 ms in that one kernel on the V69
     y, at = Tensor.empty(sum(o.numel() for o in outs), dtype=dtypes.float32, device=outs[0].device), 0
-    for o in outs:
-      y[at:at + o.numel()].assign(o.cast(dtypes.float32).flatten())
+    done = []
+    for o, vo in zip(outs, model.graph.output):
+      if vo.name in inplace_names: done.append(feeds[vo.name[5:]].assign(o.cast(dtypes.float32).reshape(feeds[vo.name[5:]].shape)))
+      else: y[at:at + o.numel()].assign(o.cast(dtypes.float32).flatten())
       at += o.numel()
-    holder["y"] = y.realize()
+    Tensor.realize(y, *done)
+    holder["y"] = y
   calls, bufs = dsp_graph.capture(fn)
   if os.environ.get("DSP_GRAPH_SINK", "1") != "0": calls = sink_calls(calls, bufs)
   if os.environ.get("DSP_GRAPH_HMX_HOIST", "1") != "0": calls = hoist_out_of_hmx_chains(calls, bufs)
@@ -306,7 +321,7 @@ def main() -> None:
       state_pairs.append((k, gidx[x], slot[x], at, nbytes))
     at += nbytes
   info = dsp_graph_v65.emit(out, calls, bufs, [t.uop.buffer for _, t in ins], y.uop.buffer,
-                            state=[(sl, off, ln) for _, _, sl, off, ln in state_pairs])
+                            state=[(sl, off, ln, int(model.graph.output[k].name in inplace_names)) for k, _, sl, off, ln in state_pairs])
   print(f"emitted {info['calls']} calls ({info['threaded_calls']} threaded), {info['kernels']} kernels, hmx={info['hmx']}, "
         f"{info['vtcm_regions']} regions in {info['vtcm_bytes']/1e6:.2f} MB VTCM, "
         f"{info['blob']/1e6:.1f} MB weights, {info['scratch']/1e6:.2f} MB scratch -> {out}", file=sys.stderr)

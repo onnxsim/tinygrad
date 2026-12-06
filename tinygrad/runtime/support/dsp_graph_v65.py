@@ -372,7 +372,10 @@ def emit(outdir, calls, bufs, inputs:list, output, state:list|None=None) -> dict
        *([f"#define G_NSTATE {len(state)}",
           "static const int G_ST_IN[G_NSTATE] = {" + ", ".join(str(x[0]) for x in state) + "};",
           "static const int G_ST_OFF[G_NSTATE] = {" + ", ".join(str(x[1]) for x in state) + "};",
-          "static const int G_ST_LEN[G_NSTATE] = {" + ", ".join(str(x[2]) for x in state) + "};"] if state else []),
+          "static const int G_ST_LEN[G_NSTATE] = {" + ", ".join(str(x[2]) for x in state) + "};",
+          # 1: the program writes the state's next value into its input itself (no loop-back copy; dsp_graph_onnx STATE_INPLACE)
+          "static const int G_ST_INPLACE[G_NSTATE] = {" + ", ".join(str(x[3] if len(x) > 3 else 0) for x in state) + "};"]
+         if state else []),
        *[f"void {k}();" for k in knames.values()],
        *([f"#define G_PERF_VOTE {int(os.environ['DSP_V65_PERF_VOTE'])}"] if int(os.environ.get("DSP_V65_PERF_VOTE", "0")) else []),
        "#ifndef G_PARALLEL\n#define G_PARALLEL(f, R, n) for (int _c = 0; _c < (n); _c++) f(R, _c)\n#endif",
@@ -482,7 +485,7 @@ def build(outdir, skel_arch:str="v68", kernel_arch:str="v65") -> tuple[pathlib.P
   # otherwise share those names and the loader binds calls to whichever was loaded first (outputs of the first corrupted)
   run([*hc, f"-mhvx={skel_arch}", "-mhvx-length=128b", *(["-mhmx"] if hmx else []), "-Wno-deprecated-non-prototype", *inc, *qurt,
        "-fvisibility=hidden", "-o", "impl.o", "skel.c"])
-  ks = [k[:-2] + ".c" for k in (compile_kernels(o, kernel_arch, cc=str(tc / "bin/hexagon-clang"), extra=(*(("-mhmx",) if hmx else ()), "-fvisibility=hidden"))
+  ks = [k[:-2] + ".c" for k in (compile_kernels(o, kernel_arch, cc=str(tc / "bin/hexagon-clang"), extra=(*(("-mhmx",) if hmx else ()), "-fvisibility=hidden", "-DG_SKEL_POOL"))
                                 if new_arch else compile_kernels(o, kernel_arch))]
   lib = tc / f"target/hexagon/lib/{skel_arch}/G0"
   run([str(tc / "bin/hexagon-link"), "-Bdynamic", "-shared", "-export-dynamic", "-o", "tg_graph.so", "skel_rpc.o", "impl.o",

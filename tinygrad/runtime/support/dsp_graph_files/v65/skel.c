@@ -20,7 +20,7 @@ static void g_parallel_hmx(void (*f)(unsigned char**, int), unsigned char** R, i
 #include "graph.h"
 #ifndef G_NSTATE
 #define G_NSTATE 0
-static const int G_ST_IN[1] = {0}, G_ST_OFF[1] = {0}, G_ST_LEN[1] = {0};
+static const int G_ST_IN[1] = {0}, G_ST_OFF[1] = {0}, G_ST_LEN[1] = {0}, G_ST_INPLACE[1] = {0};
 #endif
 
 static unsigned char* g_blob;
@@ -130,6 +130,19 @@ static void g_parallel_hmx(void (*f)(unsigned char**, int), unsigned char** R, i
 }
 
 #endif
+
+/* for a kernel that runs its own producer/consumer pipeline (hmx_q4.h): f's slices are claimed in increasing order by the
+ * helpers while this thread (holding whatever locks its caller took) runs h, then claims what is left */
+int g_pool_size(void) { return g_pool_n; }
+void g_pool_run(void (*f)(unsigned char**, int), unsigned char** R, int n, void (*h)(unsigned char**), unsigned char** hR) {
+  if (g_pool_n <= 1) { h(hR); for (int c = 0; c < n; c++) f(R, c); return; }
+  g_fn = f, g_fR = R, g_fn_n = n, g_next = 0, g_dyn = 1;
+  qurt_barrier_wait(&g_go);
+  h(hR);
+  for (int c; (c = g_claim()) < n; ) f(R, c);
+  qurt_barrier_wait(&g_done);
+  g_dyn = 0;
+}
 
 static void pool_stop(void) {
   if (g_pool_n <= 1) return;
@@ -293,7 +306,8 @@ static void graph_thread(void* p) {
     }
     j->t[0] = HAP_perf_get_time_us() - t0;
     if (j->start + j->count == G_NCALLS)
-      for (int k = 0; k < G_NSTATE; k++) g_copy(g_R[G_IN_REG[G_ST_IN[k]]], g_R[G_OUT_REG] + G_OUT_OFF + G_ST_OFF[k], G_IN_BYTES[G_ST_IN[k]]);  /* state loop-back */
+      for (int k = 0; k < G_NSTATE; k++)  /* state loop-back (an in-place state was written into its input by its last kernel) */
+        if (!G_ST_INPLACE[k]) g_copy(g_R[G_IN_REG[G_ST_IN[k]]], g_R[G_OUT_REG] + G_OUT_OFF + G_ST_OFF[k], G_IN_BYTES[G_ST_IN[k]]);
   }
   qurt_hvx_unlock();
   qurt_thread_exit(0);
@@ -347,7 +361,10 @@ int tg_graph_run(remote_handle64 h, int start, int count, int threads, int flags
 #define G_OUT_COPY(from, len) do { int n_ = (len); if (at + n_ > outLen) n_ = outLen - at; if (n_ > 0) { memcpy(out + at, o + (from), n_); at += n_; } } while (0)
       for (int k = 0; k < G_NSTATE; k++) {
         G_OUT_COPY(cur, G_ST_OFF[k] - cur);
-        if (!(flags >> (16 + k) & 1)) G_OUT_COPY(G_ST_OFF[k], G_ST_LEN[k]);
+        if (!(flags >> (16 + k) & 1)) {
+          if (G_ST_INPLACE[k]) g_copy((unsigned char*)o + G_ST_OFF[k], g_R[G_IN_REG[G_ST_IN[k]]], G_IN_BYTES[G_ST_IN[k]]);  /* its value is in the input */
+          G_OUT_COPY(G_ST_OFF[k], G_ST_LEN[k]);
+        }
         cur = G_ST_OFF[k] + G_ST_LEN[k];
       }
       G_OUT_COPY(cur, G_OUT_BYTES - cur);
