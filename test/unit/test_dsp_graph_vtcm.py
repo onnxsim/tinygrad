@@ -251,4 +251,30 @@ class TestCoreParam(unittest.TestCase):
     self.assertEqual(g._core_param(sig(["float* data0_4", "const int data2_", "float* data2_4"]), 2), 1)
     self.assertEqual(g._core_param(sig(["float* data0_4", "float* data1_4"]), 2), 2)
 
+def _hexagon_cc() -> bool:
+  import subprocess
+  try: return subprocess.run([g._cc(), "--target=hexagon", "-x", "c", "-c", "-o", os.devnull, "-"], input=b"", capture_output=True).returncode == 0
+  except OSError: return False
+
+@unittest.skipUnless(_hexagon_cc(), "needs a clang (CC) with the hexagon target")
+class TestKernelFrameLimit(unittest.TestCase):
+  # a kernel whose stack frame overruns the pool thread's stack kills the DSP process on the device: compile_kernels refuses it
+  def compile(self, nbytes:int) -> bool:
+    import subprocess
+    with tempfile.TemporaryDirectory() as d:
+      old = os.environ.get("DSP_GRAPH_OBJ_CACHE")
+      os.environ["DSP_GRAPH_OBJ_CACHE"] = str(pathlib.Path(d) / "cache")
+      try:
+        (pathlib.Path(d) / "k0.c").write_text(f"void ext(volatile char*);\nvoid k0(void) {{ volatile char buf[{nbytes}]; ext(buf); }}\n")
+        g.compile_kernels(d, arch="v68")
+        return True
+      except subprocess.CalledProcessError: return False
+      finally:
+        if old is None: os.environ.pop("DSP_GRAPH_OBJ_CACHE")
+        else: os.environ["DSP_GRAPH_OBJ_CACHE"] = old
+
+  def test_frame_limit(self):
+    self.assertTrue(self.compile(64 * 1024))
+    self.assertFalse(self.compile(g.KERNEL_FRAME_LIMIT + 4096))
+
 if __name__ == "__main__": unittest.main()

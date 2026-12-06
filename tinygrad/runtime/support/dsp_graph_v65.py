@@ -420,8 +420,14 @@ void _start(void) {
 }
 """
 
+# a kernel runs on a pool thread with skel.c's HELPER_STACK (192 KB) or on the graph thread (256 KB), with no guard page: a
+# larger frame (a codegen that spills hundreds of vectors, e.g. 605 KB for a RoPE fused with a transposed store) overruns it
+# and kills the DSP process (tg_graph_run 78, then 39 for every program until a reboot). Fail the compile instead
+KERNEL_FRAME_LIMIT = 160 * 1024
+
 def _kernel_flags(arch:str="v65") -> list[str]:
-  return [*_hvx_args(arch), "-O2", "-fPIC", "-ffreestanding", "-nostdlib", "-fno-stack-protector", "-Wno-deprecated-non-prototype"]
+  return [*_hvx_args(arch), "-O2", "-fPIC", "-ffreestanding", "-nostdlib", "-fno-stack-protector", "-Wno-deprecated-non-prototype",
+          f"-Wframe-larger-than={KERNEL_FRAME_LIMIT}", "-Werror=frame-larger-than"]
 
 def compile_kernels(outdir, arch:str="v65", cc:str|None=None, extra:tuple[str, ...]=()) -> list[str]:
   """k<n>.c -> k<n>.o, once for both the qemu program and the skel (same flags). Objects are cached across compiles by source,
