@@ -1237,6 +1237,12 @@ def _vec_column_ok(col:tuple[UOp, ...], depth:int=0) -> bool:
     if _CMP_SCOPE[0]: return True  # (HVX_GATHER_MATH) any constant lanes: a lane constructor
     return all(b is not a or lb == la + 1 for (a, la), (b, lb) in zip(((c.src[0], l) for c, l in zip(col, lanes)),
                                                                        ((c.src[0], l) for c, l in zip(col[1:], lanes[1:]))))
+  # a select on one scalar condition in every lane (hvx_revectorize's splat WHERE) under other math: a RoPE's rotate-half on its
+  # half index, x * cos + (h ? x1 : -x2) * sin, stayed 64 scalar lanes (Qwen3 q RoPE on the V68)
+  if HVX_SPLAT_WHERE and getenv("HVX_SPLAT_WHERE_NESTED", 1) and c0.op is Ops.WHERE and \
+      (_is32(c0.dtype) or c0.dtype in (dtypes.half, dtypes.int16)) and \
+      all(c.op is Ops.WHERE and c._shape == () and c.dtype == c0.dtype and c.src[0] is c0.src[0] for c in col):
+    return _vec_column_ok(tuple(c.src[1] for c in col), depth+1) and _vec_column_ok(tuple(c.src[2] for c in col), depth+1)
   if (c0.op in _vec_ops() or _cmp_vec_op(c0, len(col)) or _vec_bitcast(c0)) and \
      all(c.op is c0.op and c.dtype == c0.dtype and c.arg == c0.arg and len(c.src) == len(c0.src) for c in col):
     return all(_vec_column_ok(tuple(c.src[j] for c in col), depth+1) for j in range(len(c0.src)))

@@ -16,6 +16,8 @@ HVX_TRANSPOSE_NET = getenv("HVX_TRANSPOSE_NET", 1)
 # HVX_UPCAST_ODD: an axis no power-of-two vector width divides (attention's 900 queries / keys) may take its largest divisor
 # between 32 and the vector lane budget (900 -> 100: three HVX vectors and a 4-lane tail) instead of falling back to 4 lanes
 HVX_UPCAST_ODD = getenv("HVX_UPCAST_ODD", 0)
+# HVX_EW_DROP_MASKED: no small masked upcasts in an elementwise kernel that has a whole-vector unit-stride axis (see below)
+HVX_EW_DROP_MASKED = getenv("HVX_EW_DROP_MASKED", 0)
 # HVX_GATHER_MATH: the minimum transcendental op count for the gathering row upcast below (0: off)
 HVX_GATHER_MATH = getenv("HVX_GATHER_MATH", 3)
 
@@ -309,6 +311,14 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # a TopK's instructions
   if is_dsp and HVX_UPCAST_CONTIG and k.axes_of(AxisType.REDUCE) and to_upcast and any(
       k.full_shape[a] % w == 0 and a not in to_upcast and _unit_stride(k, a) for a in k.upcastable_dims for w in (128, 64, 32)):
+    to_upcast = []
+  # HVX_EW_DROP_MASKED=1: elementwise too, when another axis is unit-stride in every buffer and fills 32-lane vectors. A RoPE's
+  # rotate-half (Slice/Neg/Concat) masks its 2 halves: upcast, they mixed lanes i and i+64 of one vector, and the rest of the
+  # upcast budget went to the rows as 8 KB-strided gathers -- all scalar code. Kept as a loop, each half is one whole-vector
+  # select (ops_dsp's nested splat WHERE): the Qwen3 q RoPE 491 -> 29 us on the V68. Off by default: the masked upcasts keep a
+  # bitonic sort's cat selects out of the inner loop (see above)
+  if is_dsp and HVX_EW_DROP_MASKED and not k.axes_of(AxisType.REDUCE) and to_upcast and any(
+      a not in to_upcast and _every_unit_stride(k, a) and k.full_shape[a] % 32 == 0 for a in k.upcastable_dims):
     to_upcast = []
   for axis in to_upcast[::-1]: k.apply_opt(Opt(OptOps.UPCAST, axis, 0))
 
