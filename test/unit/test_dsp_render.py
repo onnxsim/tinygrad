@@ -50,6 +50,24 @@ class TestDSPRender(unittest.TestCase):
     finally: heuristic.HVX_UPCAST_ODD = old
     self.assertIn("E_1800_9_100", src)
 
+  def test_rope_rotate_half_is_vector(self):
+    # Qwen3's q RoPE on [rows, heads, hd], then the transpose to [heads, rows, hd]: the rotate-half's Concat masks the two halves.
+    # Upcast, they mixed lanes i and i+64, the rows took the rest as gathers and every lane was scalar code (491 us on the V68).
+    # With HVX_EW_DROP_MASKED the halves are a loop and each is one whole-vector select under the math (nested splat WHERE): 29 us
+    from tinygrad.codegen.opt import heuristic
+    def rope(rows:int) -> Tensor:
+      x, cos, sin = Tensor.empty(rows, 16, 128), Tensor.empty(rows, 1, 128), Tensor.empty(rows, 1, 128)
+      return (x * cos + Tensor.cat(-x[..., 64:], x[..., :64], dim=-1) * sin).permute(1, 0, 2).contiguous()
+    old = heuristic.HVX_EW_DROP_MASKED
+    try:  # (two row counts: a kernel's program is cached by its AST, whatever the flag)
+      heuristic.HVX_EW_DROP_MASKED = 0
+      self.assertNotIn("ext_vector_type", dsp_source(rope(16)), "the masked-upcast default changed: update this test")
+      heuristic.HVX_EW_DROP_MASKED = 1
+      src = dsp_source(rope(32))
+    finally: heuristic.HVX_EW_DROP_MASKED = old
+    self.assertNotRegex(src, r"\bfloat (alu|val)\d+ = ", "RoPE lanes rendered as scalar code")
+    self.assertIn("(Lidx2_0!=0)?val0:", src)
+
   def test_odd_width_qf_helpers_are_vector(self):
     # an odd-width (100-lane) qfloat exp is the 32-lane vector helper on padded registers, not 100 scalar calls
     out = ops_dsp._hvx_chunked(100, lambda c: f"__tg_exp2_v({c})", ["x"])
@@ -231,7 +249,9 @@ class TestDSPQfloat(unittest.TestCase):
     a, b, c, d = (Tensor.empty(4096) for _ in range(4))
     src = dsp_source((a - b) * (c + d))
     self.assertIn("__hvx_mul_f", src)
-    self.assertIn('__asm__("" : "+v"', src)
+    # (HVX_QF_BAR_VOR: the barrier is an integer identity on the bits, which the scheduler can interleave; else an empty asm)
+    self.assertIn("a = __hvx_bar(a); b = __hvx_bar(b);" if ops_dsp.HVX_QF_BAR_VOR else '__asm__("" : "+v"', src)
+    if ops_dsp.HVX_QF_BAR_VOR: self.assertIn("__builtin_HEXAGON_V6_vor_128B(b, b)", src)
 
   def test_widened_half_times_constant_is_renormalized(self):
     # half widened to float is qf32 in LLVM's hands, so even a multiply by a constant goes through the sf barrier helper (a

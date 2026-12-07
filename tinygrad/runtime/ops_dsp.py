@@ -83,13 +83,25 @@ def _qf_vec(x:UOp) -> bool:
   return HVX_QFLOAT and x.op is Ops.MUL and x.dtype == dtypes.float32 and x._shape is not None and \
     (n:=x.max_numel()) >= 16 and _hvx_chunkable(n) and (all(_computed(s) for s in x.src) or any(_hf_widened(s) for s in x.src))
 
+# HVX_QF_BAR_VOR=1: the barrier that forces a computed value to IEEE sf is an integer identity on its bits (vor x, x) instead of an
+# empty asm statement. Hexagon's scheduler and packetizer treat inline asm as a boundary, so with asm every multiply and exp2
+# step fenced the code: the 4 independent chains of a 128-lane exp ran one after another, one instruction per packet (Qwen3's
+# SwiGLU, 461 -> 345 packets per loop). The bitcast needs the IEEE bits just as the asm operand did; the vor is one ALU slot
+HVX_QF_BAR_VOR = getenv("HVX_QF_BAR_VOR", 1)
+def _qf_bar(x:str) -> str: return f"{x} = __hvx_bar({x});" if HVX_QF_BAR_VOR else f'__asm__("" : "+v"({x}));'
+def _qf_mulsf() -> list[str]:
+  bar = (["typedef int __hvx_i __attribute__((ext_vector_type(32)));",
+          "static inline __hvx_f __hvx_bar(__hvx_f a) {"
+          " __hvx_i b = __builtin_bit_cast(__hvx_i, a); return __builtin_bit_cast(__hvx_f, (__hvx_i)__builtin_HEXAGON_V6_vor_128B(b, b)); }"]
+         if HVX_QF_BAR_VOR else [])
+  return [*bar, f"static inline __hvx_f __hvx_mulsf(__hvx_f a, __hvx_f b) {{ {_qf_bar('a')} {_qf_bar('b')} return a*b; }}"]
+
 def _qf_helpers(uops:list[UOp], vec_type) -> list[str]:
   widths = sorted({x.max_numel() for x in uops if _qf_vec(x)})
   if not widths: return []
   # everything stays in registers: wider vectors are split into / rebuilt from whole HVX registers with shufflevector
   # (going through `((__hvx_v*)&a)[i]` instead forces a stack round trip per register -- measured 10x slower)
-  out = ["typedef float __hvx_f __attribute__((ext_vector_type(32)));",
-         "static inline __hvx_f __hvx_mulsf(__hvx_f a, __hvx_f b) { __asm__(\"\" : \"+v\"(a)); __asm__(\"\" : \"+v\"(b)); return a*b; }"]
+  out = ["typedef float __hvx_f __attribute__((ext_vector_type(32)));", *_qf_mulsf()]
   for n in widths:
     t = vec_type(n)
     out.append(f"static inline {t} __hvx_mul_f{n}({t} a, {t} b) {{ return ({t}){_hvx_chunked(n, lambda a, b: f'__hvx_mulsf({a}, {b})', ['a', 'b'])}; }}")
@@ -160,14 +172,13 @@ def _qf_math_helpers(uops:list[UOp], vtype) -> list[str]:
   if not uses: return []
   poly = "".join(f" p = __hvx_mulsf(p, f) + {c}f;" for c in _QF_EXP2_C[1:])
   out = ["typedef float __hvx_f __attribute__((ext_vector_type(32)));",
-         "typedef int __hvx_i __attribute__((ext_vector_type(32)));",
-         "static inline __hvx_f __hvx_mulsf(__hvx_f a, __hvx_f b) { __asm__(\"\" : \"+v\"(a)); __asm__(\"\" : \"+v\"(b)); return a*b; }",
+         "typedef int __hvx_i __attribute__((ext_vector_type(32)));", *_qf_mulsf(),
          "static inline __hvx_f __tg_exp2_v(__hvx_f x) {"
          " x = __builtin_elementwise_min(__builtin_elementwise_max(x, (__hvx_f)(-126.0f)), (__hvx_f)(126.0f));"
-         " __hvx_f r = x + 12582912.0f; __asm__(\"\" : \"+v\"(r));"
+         f" __hvx_f r = x + 12582912.0f; {_qf_bar('r')}"
          " __hvx_i n = __builtin_bit_cast(__hvx_i, r) - 0x4B400000; __hvx_f f = x - (r - 12582912.0f);"
          f" __hvx_f p = {_QF_EXP2_C[0]}f * f + {_QF_EXP2_C[1]}f;" + poly.split(";", 1)[1] +
-         " __asm__(\"\" : \"+v\"(p)); return __builtin_bit_cast(__hvx_f, __builtin_bit_cast(__hvx_i, p) + (n << 23)); }",
+         f" {_qf_bar('p')} return __builtin_bit_cast(__hvx_f, __builtin_bit_cast(__hvx_i, p) + (n << 23)); }}",
          "static inline __hvx_f __tg_recip_v(__hvx_f x) {"
          " __hvx_f y = __builtin_bit_cast(__hvx_f, 0x7EF311C7 - __builtin_bit_cast(__hvx_i, x));"
          " for (int k = 0; k < 3; k++) y = __hvx_mulsf(y, 2.0f - __hvx_mulsf(x, y)); return y; }",
@@ -1237,6 +1248,12 @@ def _vec_column_ok(col:tuple[UOp, ...], depth:int=0) -> bool:
     if _CMP_SCOPE[0]: return True  # (HVX_GATHER_MATH) any constant lanes: a lane constructor
     return all(b is not a or lb == la + 1 for (a, la), (b, lb) in zip(((c.src[0], l) for c, l in zip(col, lanes)),
                                                                        ((c.src[0], l) for c, l in zip(col[1:], lanes[1:]))))
+  # a select on one scalar condition in every lane (hvx_revectorize's splat WHERE) under other math: a RoPE's rotate-half on its
+  # half index, x * cos + (h ? x1 : -x2) * sin, stayed 64 scalar lanes (Qwen3 q RoPE on the V68)
+  if HVX_SPLAT_WHERE and getenv("HVX_SPLAT_WHERE_NESTED", 1) and c0.op is Ops.WHERE and \
+      (_is32(c0.dtype) or c0.dtype in (dtypes.half, dtypes.int16)) and \
+      all(c.op is Ops.WHERE and c._shape == () and c.dtype == c0.dtype and c.src[0] is c0.src[0] for c in col):
+    return _vec_column_ok(tuple(c.src[1] for c in col), depth+1) and _vec_column_ok(tuple(c.src[2] for c in col), depth+1)
   if (c0.op in _vec_ops() or _cmp_vec_op(c0, len(col)) or _vec_bitcast(c0)) and \
      all(c.op is c0.op and c.dtype == c0.dtype and c.arg == c0.arg and len(c.src) == len(c0.src) for c in col):
     return all(_vec_column_ok(tuple(c.src[j] for c in col), depth+1) for j in range(len(c0.src)))
@@ -3422,7 +3439,8 @@ class DSPRenderer(ClangRenderer):
     prefix += _qf_helpers(uops, lambda n: self._render_dtype(dtypes.float32, n, AddrSpace.REG))
     qm = _qf_math_helpers(uops, lambda dt, n: self._render_dtype(dt, n, AddrSpace.REG))
     if qm and not any("typedef float __hvx_f " in p for p in prefix): prefix += qm
-    elif qm: prefix += [h for h in qm if not h.startswith(("typedef float __hvx_f", "static inline __hvx_f __hvx_mulsf"))]
+    elif qm: prefix += [h for h in qm if not h.startswith(("typedef float __hvx_f", "static inline __hvx_f __hvx_mulsf",
+                                                           "static inline __hvx_f __hvx_bar"))]
     prefix += _hf_exp2_helpers(uops, lambda dt, n: self._render_dtype(dt, n, AddrSpace.REG))
     prefix += _cmp_helpers(uops)
     if any(_scalar_h2f(u) for u in uops): prefix.append(_H2F)
