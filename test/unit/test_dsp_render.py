@@ -249,7 +249,9 @@ class TestDSPQfloat(unittest.TestCase):
     a, b, c, d = (Tensor.empty(4096) for _ in range(4))
     src = dsp_source((a - b) * (c + d))
     self.assertIn("__hvx_mul_f", src)
-    self.assertIn('__asm__("" : "+v"', src)
+    # (HVX_QF_BAR_VOR: the barrier is an integer identity on the bits, which the scheduler can interleave; else an empty asm)
+    self.assertIn("a = __hvx_bar(a); b = __hvx_bar(b);" if ops_dsp.HVX_QF_BAR_VOR else '__asm__("" : "+v"', src)
+    if ops_dsp.HVX_QF_BAR_VOR: self.assertIn("__builtin_HEXAGON_V6_vor_128B(b, b)", src)
 
   def test_widened_half_times_constant_is_renormalized(self):
     # half widened to float is qf32 in LLVM's hands, so even a multiply by a constant goes through the sf barrier helper (a
