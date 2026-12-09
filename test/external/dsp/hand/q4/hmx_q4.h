@@ -12,9 +12,10 @@
  * multiplied by the group's scales and added into an fp32 (qf32) accumulator. One fp16 rounding of the sum at the end.
  * The scale is per group, so it cannot be applied once after the whole K reduction (the per-column variant measured 9363
  * elements past fp16 rounding at 2560 x 2560, this one none on hexagon-sim).
- * VTCM (from __hmx_vtcm): table @0, partial tile @2 KB, weight tiles @4 KB (8 KB), A tiles @256 KB (K/32 tiles, 2 KB each).
- * A group's 8 KB span never crosses a 256 KB window, so K up to 10240 works with HMX_VTCM_KB >= 1024 (PLaMo's down projection).
- * The caller sets up the HMX power and context. */
+ * VTCM (from __hmx_vtcm), single-thread kernel: table @0, weight tiles @4 KB (8 KB), partial tiles @16 KB, A tiles @256 KB
+ * (K/32 tiles, 2 KB each). Threaded kernel: table @0, output vectors @2 KB, A tiles @256 KB, partial tile banks @1 MB, the
+ * DMA'd codes @2 MB (3 x ng x 2 KB), the weight tile ring @2.5 MB (256 KB): HMX_VTCM_KB >= 2816. A group's 8 KB span never
+ * crosses a 256 KB window. The caller sets up the HMX power and context. */
 #ifndef HMX_Q4_H
 #define HMX_Q4_H
 #include <stdint.h>
@@ -137,7 +138,25 @@ static inline void __q4_expand4(__fp16* W, const unsigned char* src, HVX_Vector 
  * order per output element is the same as the per-group loop, so the result is bit-identical to it. */
 /* the scale-and-sum epilogue of column block nb from its partial tiles PSb, then the block's rows to C */
 static inline void __q4_epilogue(__fp16* C, const __fp16* PSb, __fp16* OUT, const __fp16* sc, int M, int N, int ng, int nb) {
-    for (int hf = 0; hf < 2; hf++) {
+  /* output vector v holds rows 2v and 2v+1: only the first (M+1)/2 carry rows; for M <= 8 one pass of 4 accumulators */
+  const int nv = (M + 1) / 2;
+  if (nv <= 4) {
+    HVX_Vector a0l = Q6_V_vzero(), a0h = Q6_V_vzero(), a1l = Q6_V_vzero(), a1h = Q6_V_vzero();
+    HVX_Vector a2l = Q6_V_vzero(), a2h = Q6_V_vzero(), a3l = Q6_V_vzero(), a3h = Q6_V_vzero();
+    for (int g = 0; g < ng; g++) {
+      HVX_Vector s = *(const HVX_Vector*)(sc + ((size_t)nb * ng + g) * 64);
+      const HVX_Vector* pg = (const HVX_Vector*)(PSb + (size_t)g * 1024);
+      { HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(pg[0], s); a0l = Q6_Vqf32_vadd_Vqf32Vqf32(a0l, Q6_V_lo_W(w)); a0h = Q6_Vqf32_vadd_Vqf32Vqf32(a0h, Q6_V_hi_W(w)); }
+      { HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(pg[1], s); a1l = Q6_Vqf32_vadd_Vqf32Vqf32(a1l, Q6_V_lo_W(w)); a1h = Q6_Vqf32_vadd_Vqf32Vqf32(a1h, Q6_V_hi_W(w)); }
+      { HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(pg[2], s); a2l = Q6_Vqf32_vadd_Vqf32Vqf32(a2l, Q6_V_lo_W(w)); a2h = Q6_Vqf32_vadd_Vqf32Vqf32(a2h, Q6_V_hi_W(w)); }
+      { HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(pg[3], s); a3l = Q6_Vqf32_vadd_Vqf32Vqf32(a3l, Q6_V_lo_W(w)); a3h = Q6_Vqf32_vadd_Vqf32Vqf32(a3h, Q6_V_hi_W(w)); }
+    }
+    ((HVX_Vector*)OUT)[0] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a0h, a0l));
+    ((HVX_Vector*)OUT)[1] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a1h, a1l));
+    ((HVX_Vector*)OUT)[2] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a2h, a2l));
+    ((HVX_Vector*)OUT)[3] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a3h, a3l));
+  } else
+    for (int hf = 0; hf < (nv + 7) / 8; hf++) {
     HVX_Vector a0l = Q6_V_vzero(), a0h = Q6_V_vzero();
     HVX_Vector a1l = Q6_V_vzero(), a1h = Q6_V_vzero();
     HVX_Vector a2l = Q6_V_vzero(), a2h = Q6_V_vzero();
@@ -167,7 +186,7 @@ static inline void __q4_epilogue(__fp16* C, const __fp16* PSb, __fp16* OUT, cons
     ((HVX_Vector*)OUT)[8 * hf + 6] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a6h, a6l));
     ((HVX_Vector*)OUT)[8 * hf + 7] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a7h, a7l));
     }
-    for (int v = 0; v < 16; v++) {
+    for (int v = 0; v < nv; v++) {
       HVX_Vector x = ((const HVX_Vector*)OUT)[v];
       HVX_VectorPair d = Q6_W_vdeal_VVR(x, x, -2);
       unsigned short t0[64] __attribute__((aligned(128))), t1[64] __attribute__((aligned(128)));
@@ -272,6 +291,7 @@ static void __hmx_q4_gemm(__fp16* C, const __fp16* A, const unsigned char* codes
  * each column block's scale-and-sum epilogue. A slot's ready flag holds its group index + 1. */
 /* G_SKEL_POOL: dsp_graph_v65.build links the kernel with skel.c's pool; other builds (sim_q4.c, hexsim's captured kernels) have no
  * pool and run the single-thread kernel */
+extern unsigned int __hmx_vtcm_size __attribute__((weak));  /* the VTCM this run holds (dsp_graph_v65 skel.c) */
 #ifdef G_SKEL_POOL
 extern int g_pool_size(void);
 extern void g_pool_run(void (*f)(unsigned char**, int), unsigned char** R, int n, void (*h)(unsigned char**), unsigned char** hR);
@@ -281,42 +301,103 @@ static inline void g_pool_run(void (*f)(unsigned char**, int), unsigned char** R
   (void)f; (void)R; (void)n; (void)h; (void)hR;
 }
 #endif
-#define __Q4_S 8
+/* The work is handed out in chunks of gc groups (the largest divisor of ng up to __Q4_GC): a slice expands one chunk
+ * (gc x 8 KB of weight tiles) into the ring, and the consumer takes a whole chunk per ready flag. One handoff per group cost
+ * ~70 ns, 0.9 of the 2.15 ms of the 8x2560x20480 GEMM on the Q8B (measured with no work in the slices); per chunk it is
+ * 1/gc of that. */
+#ifndef __Q4_GC
+#define __Q4_GC 8
+#endif
+#ifndef __Q4_RING
+#define __Q4_RING 32  /* ring size in groups (32 x 8 KB = 256 KB, at 2.5 MB): __Q4_RING / gc chunk slots */
+#endif
 #define __Q4_B 4
-/* slices, claimed in increasing order by the helpers: for each column block nb its ng groups (expand into the ring), then
- * the epilogue of block nb - 1 (none for nb = 0), and the last block's epilogue at the end. The consumer stores block nb's
- * partials into bank nb % __Q4_B, after that bank's previous epilogue (block nb - __Q4_B) has finished. */
+/* __Q4_UDMA=1 (default): the codes of column block nb (ng * 2 KB, contiguous) are copied by the user DMA engine into VTCM
+ * buffer nb % __Q4_D (pieces of at most 64 KB); the consumer queues block nb + __Q4_D once block nb is MAC'd, and a helper
+ * waits for its block's last done bit before expanding from VTCM. The issuing thread executes dmpoll while it waits: the
+ * engine can wait on a VTCM translation miss until the thread that queued the copy executes a DMA instruction (nfcxx
+ * docs/notes/uop-hexagon-measure.md, "A done bit can stay clear forever"). On the Q8B (8 rows, chunks of up to 8 groups):
+ * 8x2560x20480 1.54 -> 1.36 ms, 8x10240x2560 0.70 -> 0.58 ms against l2fetch boxes (__Q4_UDMA=0). */
+#ifndef __Q4_UDMA
+#define __Q4_UDMA 1
+#endif
+#define __Q4_D 3
+#define __Q4_PIECE 65536
+#define __Q4_MAXP 3  /* pieces per block: ng * 2 KB <= 160 KB (K <= 10240) */
+#if __Q4_UDMA
+#define __Q4_SPIN() do { unsigned __st; __asm__ volatile("%0 = dmpoll" : "=r"(__st) : : "memory"); (void)__st; } while (0)
+#else
+#define __Q4_SPIN() do { } while (0)
+#endif
+typedef struct __q4_desc { struct __q4_desc* next; unsigned ctl; const void* src; void* dst; } __attribute__((aligned(32))) __q4_desc;
+/* slices, claimed in increasing order by the helpers: for each column block nb its ng / gc chunks (expand into the ring),
+ * then the epilogue of block nb - 1 (none for nb = 0), and the last block's epilogue at the end. The consumer stores block
+ * nb's partials into bank nb % __Q4_B, after that bank's previous epilogue (block nb - __Q4_B) has finished. */
 typedef struct {
   HVX_Vector lut;
   __fp16 *C, *tbl, *ring, *PS, *OUT, *At;
   const __fp16* sc;
   const unsigned char* codes;
-  int M, N, ng, nt, total, bank_tiles;
-  volatile int consumed;
-  volatile int ready[__Q4_S];
+  int M, N, ng, nt, gc, ngc, nslot, bank_tiles;
+  unsigned char* stage;           /* __Q4_UDMA: __Q4_D VTCM buffers of ng * 2 KB */
+  __q4_desc* tail;                /* the last descriptor queued (consumer thread only) */
+  volatile int staged[__Q4_D];    /* the block buffer b holds (or is receiving), -1 none */
+  __q4_desc d[__Q4_D][__Q4_MAXP];
+  volatile int consumed;          /* chunks MAC'd */
+  volatile int ready[__Q4_RING];  /* chunk slot: chunk index + 1 once expanded */
   volatile int bank_done[__Q4_B];
 } __q4_job_t;
 static __q4_job_t __q4_job __attribute__((aligned(128)));
+#if __Q4_UDMA
+/* queue the copy of block nb's codes into buffer nb % __Q4_D (consumer thread) */
+static inline void __q4_dma_block(__q4_job_t* j, int nb) {
+  const int b = nb % __Q4_D;
+  const size_t bytes = (size_t)j->ng * 2048;
+  const unsigned char* src = j->codes + (size_t)nb * bytes;
+  j->staged[b] = nb;
+  for (size_t off = 0, p = 0; off < bytes; off += __Q4_PIECE, p++) {
+    __q4_desc* d = &j->d[b][p];
+    const size_t n = bytes - off < __Q4_PIECE ? bytes - off : __Q4_PIECE;
+    d->next = 0; d->ctl = (unsigned)n | (1u << 30); d->src = src + off; d->dst = j->stage + (size_t)b * bytes + off;
+    if (j->tail) __asm__ volatile("release(%0):at\n\tdmlink(%1, %0)" : : "r"(d), "r"(j->tail) : "memory");
+    else __asm__ volatile("release(%0):at\n\tdmstart(%0)" : : "r"(d) : "memory");
+    j->tail = d;
+  }
+}
+/* block nb's codes in VTCM, once its copy is done (helper threads) */
+static inline const unsigned char* __q4_dma_ready(__q4_job_t* j, int nb) {
+  const int b = nb % __Q4_D;
+  const int last = (int)(((size_t)j->ng * 2048 - 1) / __Q4_PIECE);
+  while (!(j->staged[b] == nb && (((volatile __q4_desc*)&j->d[b][last])->ctl & (1u << 31)))) __Q4_SPIN();
+  return j->stage + (size_t)b * j->ng * 2048;
+}
+#endif
 static void __q4_slice(unsigned char** R, int s) {
   __q4_job_t* j = (__q4_job_t*)R;
-  const int ng = j->ng, per = ng + 1;
+  const int ng = j->ng, ngc = j->ngc, gc = j->gc, per = ngc + 1;
   const int last = s == j->nt * per;  /* the last block's epilogue */
-  const int nb = last ? j->nt : s / per, r = last ? ng : s % per;
-  if (r < ng) {  /* group (nb, r) */
-    const int G = nb * ng + r;
-    while (G - j->consumed >= __Q4_S) { }
-    /* the next block's codes in one l2fetch box, by whoever expands this block's first group */
+  const int nb = last ? j->nt : s / per, r = last ? ngc : s % per;
+  if (r < ngc) {  /* chunk (nb, r): groups r * gc .. r * gc + gc - 1 */
+    const int Cc = nb * ngc + r, slot = Cc % j->nslot;
+    while (j->consumed < Cc - j->nslot + 1) { }  /* the slot's previous chunk is MAC'd */
+#if __Q4_UDMA
+    const unsigned char* src = __q4_dma_ready(j, nb) + (size_t)r * gc * 2048;
+#else
+    /* the next block's codes in one l2fetch box, by whoever expands this block's first chunk */
     if (r == 0 && nb + 1 < j->nt) __q4_box(j->codes + (size_t)(nb + 1) * ng * 2048, 2048, ng);
-    __q4_expand4(j->ring + (size_t)(G % __Q4_S) * 4096, j->codes + (size_t)G * 2048, j->lut);
+    const unsigned char* src = j->codes + ((size_t)nb * ng + (size_t)r * gc) * 2048;
+#endif
+    __fp16* dst = j->ring + (size_t)slot * gc * 4096;
+    for (int i = 0; i < gc; i++) __q4_expand4(dst + (size_t)i * 4096, src + (size_t)i * 2048, j->lut);
     __asm__ volatile("barrier" ::: "memory");
-    j->ready[G % __Q4_S] = G + 1;
+    j->ready[slot] = Cc + 1;
     return;
   }
   const int e = nb - 1;  /* epilogue of block e (s == nt * per: the last block) */
   if (e < 0) return;
   /* the next block's scales, a block ahead of its epilogue (fetched just before use, 16 dependent DDR loads per block) */
   if (e + 1 < j->nt) __q4_box(j->sc + (size_t)(e + 1) * ng * 64, 128, ng);
-  while (j->consumed < (e + 1) * ng) { }
+  while (j->consumed < (e + 1) * ngc) { }
   __q4_epilogue(j->C, j->PS + (size_t)(e % __Q4_B) * j->bank_tiles * 1024, j->OUT + (size_t)(e % __Q4_B) * 1024, j->sc, j->M,
                 j->N, ng, e);
   __asm__ volatile("barrier" ::: "memory");
@@ -324,43 +405,73 @@ static void __q4_slice(unsigned char** R, int s) {
 }
 static void __q4_consume(unsigned char** R) {
   __q4_job_t* j = (__q4_job_t*)R;
-  const int ng = j->ng;
-  for (int G = 0; G < j->total; G++) {
-    const int nb = G / ng, g = G % ng;
-    if (g == 0 && nb >= __Q4_B) while (j->bank_done[nb % __Q4_B] != nb - __Q4_B + 1) { }
-    while (j->ready[G % __Q4_S] != G + 1) { }
-    __q4_set_table(j->tbl);
-    __q4_mac(j->At + 4 * g * 1024, j->ring + (size_t)(G % __Q4_S) * 4096, 4);
-    __q4_store(j->PS + ((size_t)(nb % __Q4_B) * j->bank_tiles + g) * 1024);
+  const int ngc = j->ngc, gc = j->gc, total = j->nt * ngc;
+#if __Q4_UDMA
+  j->tail = 0;
+  for (int nb = 0; nb < __Q4_D && nb < j->nt; nb++) __q4_dma_block(j, nb);
+#endif
+  for (int Cc = 0; Cc < total; Cc++) {
+    const int nb = Cc / ngc, r = Cc % ngc, slot = Cc % j->nslot;
+    if (r == 0 && nb >= __Q4_B) while (j->bank_done[nb % __Q4_B] != nb - __Q4_B + 1) { __Q4_SPIN(); }
+    while (j->ready[slot] != Cc + 1) { __Q4_SPIN(); }
+    const __fp16* w = j->ring + (size_t)slot * gc * 4096;
+    __fp16* ps = j->PS + ((size_t)(nb % __Q4_B) * j->bank_tiles + (size_t)r * gc) * 1024;
+    const __fp16* at = j->At + (size_t)r * gc * 4096;
+    for (int i = 0; i < gc; i++) {
+      __q4_set_table(j->tbl);
+      __q4_mac(at + (size_t)i * 4096, w + (size_t)i * 4096, 4);
+      __q4_store(ps + (size_t)i * 1024);
+    }
     __asm__ volatile("barrier" ::: "memory");
-    j->consumed = G + 1;
+    j->consumed = Cc + 1;
+#if __Q4_UDMA
+    if (r == ngc - 1 && nb + __Q4_D < j->nt) __q4_dma_block(j, nb + __Q4_D);
+#endif
   }
+#if __Q4_UDMA
+  { unsigned dm0; __asm__ volatile("%0 = dmwait" : "=r"(dm0) : : "memory"); (void)dm0; }
+#endif
 }
 static void __hmx_q4_gemm(__fp16* C, const __fp16* A, const unsigned char* codes, const __fp16* sc, int M, int K, int N) {
   /* the helpers spin while they wait, holding their HVX contexts: with more pool threads than the cDSP's 4 HVX contexts one
    * of them could wait for a context forever (a 6-thread pool hung the Q8B's cDSP) */
-  if (g_pool_size() < 2 || g_pool_size() > 4) { __hmx_q4_gemm1(C, A, codes, sc, M, K, N); return; }
+  /* the threaded layout reaches 2.75 MB into the VTCM (the ring): a smaller pool (HMX_VTCM_KB) runs the single-thread kernel,
+   * which stays within 1 MB */
+  if (g_pool_size() < 2 || g_pool_size() > 4 || &__hmx_vtcm_size == 0 || __hmx_vtcm_size < 2816u * 1024u) {
+    __hmx_q4_gemm1(C, A, codes, sc, M, K, N);
+    return;
+  }
   unsigned char* vt = __q4_vtcm();
   __q4_job_t* j = &__q4_job;
   const int ng = K / 128, nt = N / 32;
+  j->gc = __Q4_GC;
+  while (ng % j->gc) j->gc--;  /* the largest divisor of ng up to __Q4_GC */
+  j->ngc = ng / j->gc;
+  j->nslot = __Q4_RING / j->gc;
   j->tbl = (__fp16*)(vt + 0);
   j->OUT = (__fp16*)(vt + 2048);                         /* __Q4_B x 2 KB */
-  j->ring = (__fp16*)(vt + 2048 + __Q4_B * 2048);        /* __Q4_S x 8 KB */
+  j->ring = (__fp16*)(vt + 2621440);                     /* __Q4_RING x 8 KB (to 2.75 MB): needs HMX_VTCM_KB >= 2816 */
   j->At = (__fp16*)(vt + 262144);                        /* K/32 tiles (<= 640 KB for K = 10240) */
-  j->PS = (__fp16*)(vt + 1048576);                       /* __Q4_B banks of ng partial tiles */
+  j->PS = (__fp16*)(vt + 1048576);                       /* __Q4_B banks of ng partial tiles (<= 640 KB) */
+#if __Q4_UDMA
+  j->stage = vt + 2097152;                               /* __Q4_D x ng * 2 KB (<= 480 KB): needs HMX_VTCM_KB >= 2560 */
+  for (int b = 0; b < __Q4_D; b++) j->staged[b] = -1;
+#endif
   j->bank_tiles = ng;
-  j->C = C, j->sc = sc, j->codes = codes, j->M = M, j->N = N, j->ng = ng, j->nt = nt, j->total = nt * ng;
+  j->C = C, j->sc = sc, j->codes = codes, j->M = M, j->N = N, j->ng = ng, j->nt = nt;
   j->consumed = 0;
-  for (int s = 0; s < __Q4_S; s++) j->ready[s] = 0;
+  for (int s = 0; s < __Q4_RING; s++) j->ready[s] = 0;
   for (int b = 0; b < __Q4_B; b++) j->bank_done[b] = 0;
   for (int i = 0; i < 64; i++) ((unsigned*)j->tbl)[i] = 0;
   unsigned short lv[64] __attribute__((aligned(128)));
   for (int i = 0; i < 64; i++) lv[i] = (i % 2 == 0 && i / 2 < 16) ? __q4_lut_bits[i / 2] : 0;
   j->lut = *(HVX_Vector*)lv;
   __q4_pack_a((const uint16_t*)A, M, K, (uint16_t*)j->At);
+#if !__Q4_UDMA
   __q4_box(codes, 2048, ng);
+#endif
   __asm__ volatile("barrier" ::: "memory");
-  g_pool_run(__q4_slice, (unsigned char**)j, nt * (ng + 1) + 1, __q4_consume, (unsigned char**)j);
+  g_pool_run(__q4_slice, (unsigned char**)j, nt * (j->ngc + 1) + 1, __q4_consume, (unsigned char**)j);
 }
 #endif
 #endif /* HMX_Q4_H */
