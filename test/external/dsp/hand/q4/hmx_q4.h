@@ -354,11 +354,18 @@ static inline void __q4_dma_block(__q4_job_t* j, int nb) {
   const int b = nb % __Q4_D;
   const size_t bytes = (size_t)j->ng * 2048;
   const unsigned char* src = j->codes + (size_t)nb * bytes;
-  j->staged[b] = nb;
-  for (size_t off = 0, p = 0; off < bytes; off += __Q4_PIECE, p++) {
+  const int np = (int)((bytes + __Q4_PIECE - 1) / __Q4_PIECE);
+  /* the descriptors first (their done bits cleared), then the block number: a helper that sees staged[b] == nb must not see the
+   * done bit of the copy this buffer held before (an earlier block, or another matrix in an earlier call) */
+  for (int p = 0; p < np; p++) {
     __q4_desc* d = &j->d[b][p];
-    const size_t n = bytes - off < __Q4_PIECE ? bytes - off : __Q4_PIECE;
+    const size_t off = (size_t)p * __Q4_PIECE, n = bytes - off < __Q4_PIECE ? bytes - off : __Q4_PIECE;
     d->next = 0; d->ctl = (unsigned)n | (1u << 30); d->src = src + off; d->dst = j->stage + (size_t)b * bytes + off;
+  }
+  __asm__ volatile("barrier" ::: "memory");
+  j->staged[b] = nb;
+  for (int p = 0; p < np; p++) {
+    __q4_desc* d = &j->d[b][p];
     if (j->tail) __asm__ volatile("release(%0):at\n\tdmlink(%1, %0)" : : "r"(d), "r"(j->tail) : "memory");
     else __asm__ volatile("release(%0):at\n\tdmstart(%0)" : : "r"(d) : "memory");
     j->tail = d;
