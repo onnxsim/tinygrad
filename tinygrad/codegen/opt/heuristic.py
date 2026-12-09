@@ -184,11 +184,15 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     r = k.axes_of(AxisType.REDUCE)[0]
     R = int(k.full_shape[r]) if isinstance(k.full_shape[r], int) else 0
     # (R = 32 with the transpose network: the 32 groups' rows are a 32 x 32 block, the sum is over its columns -- HVX_TRANSPOSE_NET)
-    if (2 <= R <= 8 or (R == 32 and HVX_TRANSPOSE_NET)) and _every_unit_stride(k, r):
+    # (R a larger multiple of 32, up to HVX_ROW_REDUCE_MAX: the same 32 x 32 blocks, a loop over the R / 32 of them. The second
+    # stage of a softmax's max and sum over 256 keys, 192 groups of 128: left to the generic rules, 64 groups as lanes, every
+    # load a scalar 512 bytes from the last -- 434 us a call, 21 ms of PLaMo 3's 172 ms decode pass on the V68)
+    wide = HVX_TRANSPOSE_NET and R > 32 and R % 32 == 0 and R <= getenv("HVX_ROW_REDUCE_MAX", 1024)
+    if (2 <= R <= 8 or (R == 32 and HVX_TRANSPOSE_NET) or wide) and _every_unit_stride(k, r):
       for a in k.upcastable_dims[::-1]:
         if k.full_shape[a] % 32 == 0 and _stride_in_every(k, a, R, k.rngs[r]):
           k.apply_opt(Opt(OptOps.UPCAST, a, 32))
-          k.apply_opt(Opt(OptOps.UNROLL, k.unrollable_dims.index(k.axes_of(AxisType.REDUCE)[0]), 0))  # (the upcast moved it)
+          k.apply_opt(Opt(OptOps.UNROLL, k.unrollable_dims.index(k.axes_of(AxisType.REDUCE)[0]), 32 if wide else 0))  # (the upcast moved it)
           return apply_threads(k)
 
   # ...and the elementwise kernels over such groups (the softmax's normalisation): the small axis whole and 128 / R groups, so
